@@ -1,0 +1,82 @@
+name: Docs Preview Build (Netlify)
+
+# Replaces the vulnerable single-job `manual-netlify-preview.yml`.
+# This half runs on `pull_request` (fork token, NO secrets) and only BUILDS.
+# The deploy half (manual-netlify-deploy.yml) runs on `workflow_run`, treats the
+# built artifact as untrusted, and is the only job that holds the Netlify secret.
+# See asyncapi/generator#2184 for why PR content must never be built in a secret-bearing job.
+
+on:
+  pull_request:
+    paths:
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build docs preview site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout community PR
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Checkout website repo
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: asyncapi/website
+          ref: master
+          path: website
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Sync docs into website
+        run: |
+          rm -rf website/markdown/docs/community/*
+          cp -R docs/* website/markdown/docs/community/
+          rm -f website/markdown/docs/community/README.md
+
+      - name: Setup Node
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '20'
+
+      - name: Install deps
+        working-directory: website
+        run: npm ci --ignore-scripts
+
+      - name: Build website
+        working-directory: website
+        run: npm run build
+
+      - name: Save PR metadata
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          mkdir -p ./pr-meta
+          printf '%s\n' "$PR_NUMBER" > ./pr-meta/pr-number.txt
+
+      - name: Upload built site
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: docs-preview-site
+          path: |
+            website/out
+            website/.next
+            website/public
+          if-no-files-found: error
+          include-hidden-files: true
+
+      - name: Upload PR metadata
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: docs-preview-pr-meta
+          path: ./pr-meta

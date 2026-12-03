@@ -1,0 +1,121 @@
+name: Docs Preview Deploy (Netlify)
+
+# Deploy half of the split preview. Runs AFTER the build workflow via workflow_run,
+# treats the downloaded artifact as untrusted data (PR number reduced to digits and
+# bound to the run's head SHA), uploads with --no-build, and executes NO PR code.
+# This is the only job that holds NETLIFY_AUTH_TOKEN / NETLIFY_SITE_ID.
+
+on:
+  workflow_run:
+    workflows: ["Docs Preview Build (Netlify)"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy docs preview to Netlify
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+      pr_number: ${{ steps.pr.outputs.number }}
+      stale: ${{ steps.pr.outputs.stale }}
+    steps:
+      - name: Download built site artifact
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: docs-preview-site
+          path: site
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Download PR metadata artifact
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: docs-preview-pr-meta
+          path: pr-meta
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Read PR number (untrusted artifact -> digits only)
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR=$(tr -dc '0-9' < pr-meta/pr-number.txt)
+          if [ -z "$PR" ]; then echo "Invalid PR number"; exit 1; fi
+          CURRENT_HEAD=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)
+          if [ "$CURRENT_HEAD" != "$WORKFLOW_RUN_HEAD_SHA" ]; then
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping stale deploy: artifact head $WORKFLOW_RUN_HEAD_SHA, PR head $CURRENT_HEAD"
+          fi
+          echo "number=$PR" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node
+        if: steps.pr.outputs.stale != 'true'
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '20'
+
+      - name: Install Netlify CLI
+        if: steps.pr.outputs.stale != 'true'
+        run: npm i -g --ignore-scripts netlify-cli@23.9.5
+
+      - name: Deploy docs draft preview to Netlify
+        if: steps.pr.outputs.stale != 'true'
+        id: deploy
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          if [ -d "site/out" ]; then
+            DEPLOY_DIR="site/out"
+          elif [ -d "site/.next" ]; then
+            DEPLOY_DIR="site/.next"
+          else
+            echo "No deployable directory found (expected site/out or site/.next)"; exit 1
+          fi
+          # SECURITY: keep --no-build. The site is already built by the unprivileged
+          # build workflow; this job only uploads it. Removing --no-build would build
+          # PR-controlled content here, next to the Netlify token. See asyncapi/generator#2184.
+          DEPLOY_JSON=$(netlify deploy \
+            --auth "$NETLIFY_AUTH_TOKEN" \
+            --site "$NETLIFY_SITE_ID" \
+            --dir "$DEPLOY_DIR" \
+            --no-build \
+            --message "community repo PR #${PR_NUMBER}" \
+            --draft \
+            --json)
+          echo "$DEPLOY_JSON"
+          URL=$(echo "$DEPLOY_JSON" | jq -r '.deploy_url // empty')
+          if [ -z "$URL" ]; then echo "Netlify did not return a deploy_url"; exit 1; fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+  comment:
+    name: Post preview URL to PR
+    needs: deploy
+    if: needs.deploy.outputs.stale != 'true' && needs.deploy.outputs.url != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment preview URL on PR
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pr-number: ${{ needs.deploy.outputs.pr_number }}
+          comment-tag: netlify-docs-preview
+          message: |
+            🚀 **Docs preview deployed**
+            → ${{ needs.deploy.outputs.url }}/docs/community
