@@ -138,6 +138,23 @@ describe('Governance Board vote guard', () => {
       expect(bodies[1]).toBe('/cancel-vote');
     });
 
+    it('still cancels the vote when the explanation comment cannot be posted, and reports the failure', async () => {
+      const ctx = setup({
+        login: 'plainTscMember',
+        body: '/vote',
+        existingComments: [voteCreatedBy('plainTscMember')],
+      });
+      ctx.issues.createComment
+        .mockRejectedValueOnce(new Error('rate limited')) // the explanation
+        .mockResolvedValue({}); // the /cancel-vote
+
+      await expect(runWith(ctx)).rejects.toThrow('rate limited');
+
+      const bodies = ctx.issues.createComment.mock.calls.map(([arg]) => arg.body);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toBe('/cancel-vote');
+    });
+
     it('waits for GitVote and cancels as soon as the vote shows up', async () => {
       const ctx = setup({ login: 'plainTscMember', body: '/vote' });
       ctx.github.paginate

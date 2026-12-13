@@ -54,7 +54,7 @@ async function fetchSlackEmail(slackId, slackToken, fetchFn = fetch) {
     throw new Error(`Slack users.info failed: ${data.error}`);
   }
   // Without the `users:read.email` scope Slack answers ok, but without the email
-  const email = data.user && data.user.profile && data.user.profile.email;
+  const email = data.user?.profile?.email;
   if (!email) {
     throw new Error('Slack did not return an email (is the users:read.email scope granted?)');
   }
@@ -87,6 +87,63 @@ async function sendSlackDM(slackId, text, slackToken, fetchFn = fetch) {
 }
 
 /**
+ * Sends the Slack DM to one member.
+ */
+async function sendSlackReminder(member, { slackToken, fetchFn, year }) {
+  await sendSlackDM(member.slack, buildSlackMessage(member, year), slackToken, fetchFn);
+}
+
+/**
+ * Sends the email to one member. The address is read from the Slack profile.
+ */
+async function sendEmailReminder(member, { slackToken, fetchFn, year, sendMail }) {
+  const email = await fetchSlackEmail(member.slack, slackToken, fetchFn);
+  const result = await sendMail(email, 'boardElection', member.name, LINKS, `Governance Board election ${year}`, {
+    year,
+  });
+  if (!result?.success) {
+    throw new Error(`mail provider error: ${JSON.stringify(result?.message)}`);
+  }
+}
+
+/**
+ * Notifies one member through the requested channels. Never throws, failures are returned.
+ * @returns {Promise<{ sent: string[], failed: string[] }>}
+ */
+async function notifyMember(member, options) {
+  const { method, dryRun, log } = options;
+  const who = `${member.name || member.github} (@${member.github})`;
+  const noSlackId = `${who}: no Slack ID in the YAML files`;
+
+  if (dryRun) {
+    log(`[dry-run] would notify ${who} by ${method}, Slack ID: ${member.slack || 'MISSING'}`);
+    return { sent: [], failed: member.slack ? [] : [noSlackId] };
+  }
+  if (!member.slack) {
+    return { sent: [], failed: [noSlackId] };
+  }
+
+  const channels = [];
+  if (method === 'slack' || method === 'both') channels.push({ name: 'slack', send: sendSlackReminder });
+  if (method === 'email' || method === 'both') channels.push({ name: 'email', send: sendEmailReminder });
+
+  // The channels do not depend on each other, so one failing never stops the other
+  const outcomes = await Promise.allSettled(channels.map((channel) => channel.send(member, options)));
+
+  const sent = [];
+  const failed = [];
+  outcomes.forEach((outcome, index) => {
+    const { name } = channels[index];
+    if (outcome.status === 'fulfilled') {
+      sent.push(`${who}: ${name}`);
+    } else {
+      failed.push(`${who}: ${name} (${outcome.reason.message})`);
+    }
+  });
+  return { sent, failed };
+}
+
+/**
  * Sends the election reminder to every Governance Board member.
  *
  * A failure for one person never stops the others. All failures are collected and returned,
@@ -113,51 +170,15 @@ async function sendReminders({
   year = new Date().getUTCFullYear(),
   log = console.log,
 }) {
-  const sent = [];
-  const failed = [];
-  const wantsSlack = method === 'slack' || method === 'both';
-  const wantsEmail = method === 'email' || method === 'both';
+  const options = { method, dryRun, slackToken, sendMail, fetchFn, year, log };
 
-  for (const member of members) {
-    const who = `${member.name || member.github} (@${member.github})`;
+  // A board has only a handful of members, so all of them can be notified at the same time
+  const results = await Promise.all(members.map((member) => notifyMember(member, options)));
 
-    if (dryRun) {
-      log(`[dry-run] would notify ${who} by ${method}, Slack ID: ${member.slack || 'MISSING'}`);
-      if (!member.slack) failed.push(`${who}: no Slack ID in the YAML files`);
-      continue;
-    }
-
-    if (!member.slack) {
-      failed.push(`${who}: no Slack ID in the YAML files`);
-      continue;
-    }
-
-    if (wantsSlack) {
-      try {
-        await sendSlackDM(member.slack, buildSlackMessage(member, year), slackToken, fetchFn);
-        sent.push(`${who}: slack`);
-      } catch (error) {
-        failed.push(`${who}: slack (${error.message})`);
-      }
-    }
-
-    if (wantsEmail) {
-      try {
-        const email = await fetchSlackEmail(member.slack, slackToken, fetchFn);
-        const result = await sendMail(email, 'boardElection', member.name, LINKS, `Governance Board election ${year}`, {
-          year,
-        });
-        if (!result || !result.success) {
-          throw new Error(`mail provider error: ${JSON.stringify(result && result.message)}`);
-        }
-        sent.push(`${who}: email`);
-      } catch (error) {
-        failed.push(`${who}: email (${error.message})`);
-      }
-    }
-  }
-
-  return { sent, failed };
+  return {
+    sent: results.flatMap((result) => result.sent),
+    failed: results.flatMap((result) => result.failed),
+  };
 }
 
 /**

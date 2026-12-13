@@ -53,16 +53,17 @@ jobs:
         with:
           node-version: 20
 
-      # js-yaml is needed to read the YAML files, node-mailjet to send the emails
+      # js-yaml is needed to read the YAML files, node-mailjet to send the emails.
+      # Lifecycle scripts of the packages are not needed and are not allowed to run (supply chain security).
       - name: Install dependencies
-        run: npm ci --omit=dev && npm install --no-save node-mailjet@6.0.9
+        run: npm ci --omit=dev --ignore-scripts && npm install --no-save --ignore-scripts node-mailjet@6.0.9
 
       - name: Send the reminder
         env:
           # Scheduled runs do not have inputs, so they always really send the reminder through both channels
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
-          NOTIFY_METHOD: ${{ github.event_name == 'workflow_dispatch' && inputs.notification_method || 'both' }}
-          ONLY_GITHUB: ${{ github.event_name == 'workflow_dispatch' && inputs.only_github || '' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run || 'false' }}
+          NOTIFY_METHOD: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.notification_method || 'both' }}
+          ONLY_GITHUB: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.only_github || '' }}
           SLACK_TOKEN: ${{ secrets.SLACK_DM_TSC }}
           MAILJET_API_KEY: ${{ secrets.MAILJET_PUBLIC_KEY }}
           MAILJET_API_SECRET: ${{ secrets.MAILJET_PRIVATE_KEY }}

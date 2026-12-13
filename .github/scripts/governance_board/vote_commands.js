@@ -1,18 +1,26 @@
 /**
- * Regex that mirrors the one GitVote uses to detect its commands
- * (https://github.com/cncf/gitvote/blob/main/src/cmd.rs).
- *
- * It is important to stay in sync with GitVote: if GitVote reacts to a comment, we must react to
- * it too. For example, a comment with several lines is still a valid command for GitVote as long
- * as the command is alone on its own line, and `/vote-<profile>` also starts a vote.
- *
- * Capture groups: 1 = "vote", 2 = profile name (optional), 3 = "cancel-vote"
+ * Matches one line that is a `/vote` or `/cancel-vote` command, after trailing whitespace was removed.
+ * Capture group 1 = profile name of `/vote-<profile>` (optional).
  */
-const COMMAND_REGEX = /^\/(?:(vote)(?:-([a-zA-Z0-9_-]+))?|(cancel-vote|check-vote))\s*$/m;
+const COMMAND_LINE_REGEX = /^\/(?:vote(?:-([a-zA-Z0-9_-]+))?|cancel-vote)$/;
 
 /**
- * Detects the GitVote command in a comment body.
- * `/check-vote` is intentionally not reported, because anyone is allowed to run it.
+ * Detects the GitVote commands in a comment body.
+ *
+ * GitVote (https://github.com/cncf/gitvote/blob/main/src/cmd.rs) runs a command when it is alone on a
+ * line: `^/(vote(-profile)?|cancel-vote|check-vote)\s*$`, written in Rust where `\s` is the Unicode
+ * "White_Space" property and a line ends only at `\n`.
+ *
+ * This is a SECURITY check, so it must never detect less than GitVote does, otherwise somebody could
+ * start a vote without being noticed. For that reason:
+ * - Lines are split only at `\n`, exactly like GitVote, and nothing is allowed before the command.
+ * - Trailing whitespace is a superset of what GitVote accepts: JavaScript trims U+FEFF and others, and
+ *   U+0085 (which JavaScript does not treat as whitespace, but Rust does) is trimmed explicitly.
+ * - The first `/vote` or `/cancel-vote` line is returned. `/check-vote` lines are skipped on purpose,
+ *   because anyone may run them, and skipping them cannot hide a later `/vote` command.
+ *
+ * Detecting more than GitVote is harmless: the person gets an explanation, and a vote is cancelled
+ * only when GitVote really created one for that person.
  *
  * @param {string | null | undefined} body comment body
  * @returns {{ type: 'vote' | 'cancel-vote', profile?: string } | null}
@@ -20,21 +28,17 @@ const COMMAND_REGEX = /^\/(?:(vote)(?:-([a-zA-Z0-9_-]+))?|(cancel-vote|check-vot
 function parseVoteCommand(body) {
   if (!body) return null;
 
-  // GitVote treats Windows line endings like unix ones, so we normalise them as well
-  const match = COMMAND_REGEX.exec(String(body).replace(/\r\n/g, '\n'));
-  if (!match) return null;
+  for (const rawLine of String(body).split('\n')) {
+    const line = rawLine.replaceAll('\u0085', ' ').trimEnd();
+    const match = COMMAND_LINE_REGEX.exec(line);
+    if (!match) continue;
 
-  if (match[1]) {
-    return { type: 'vote', profile: match[2] };
-  }
-  if (match[3] === 'cancel-vote') {
-    return { type: 'cancel-vote' };
+    return line.startsWith('/cancel-vote') ? { type: 'cancel-vote' } : { type: 'vote', profile: match[1] };
   }
 
   return null;
 }
 
 module.exports = {
-  COMMAND_REGEX,
   parseVoteCommand,
 };

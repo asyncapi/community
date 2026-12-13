@@ -1,5 +1,5 @@
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
 const yaml = require('js-yaml');
 
 /**
@@ -28,7 +28,7 @@ function isTrue(value) {
 function readYamlList(filePath) {
   const content = yaml.load(fs.readFileSync(filePath, 'utf8'));
   if (!Array.isArray(content)) {
-    throw new Error(`Expected ${filePath} to contain a list`);
+    throw new TypeError(`Expected ${filePath} to contain a list`);
   }
   return content;
 }
