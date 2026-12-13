@@ -26,6 +26,28 @@ const typeToContent = {
       <p>If you're facing any challenges or need assistance, please reach out to the team.</p>
     `,
   },
+  // Yearly reminder sent to the Governance Board, see .github/workflows/board-election-reminder.yml
+  boardElection: {
+    subject: "Governance Board election: time to start preparing",
+    content: (name, links, title, custom = {}) => `
+      <p>👋 Hi ${name},</p>
+      <p>It is April ${custom.year}, so it is time to start preparing the next <strong>Governance Board election</strong>.</p>
+      <p>Board members serve 24-month terms and the elections are staggered, so some seats become available every year. Please check which seats are up for election and plan the process.</p>
+      <p><strong>What must happen (counting back from the election date):</strong></p>
+      <ul>
+        <li><strong>At least 60 days before</strong>: call for candidates, published as a blog post and promoted in the community channels.</li>
+        <li><strong>No later than 30 days before</strong>: candidate information must be sent to the Initiative.</li>
+        <li><strong>No later than 2 weeks before</strong>: the list of candidates is published on the website.</li>
+      </ul>
+      <p><strong>Useful links</strong>: </p>
+      <ul>
+      ${
+        links.map(link => `<li><strong>${link.title}</strong>: <a href="${link.url}" style="color:#007c89;font-weight:normal;text-decoration:underline" target="_blank">${link.url}</a></li>`).join('')
+      }
+      </ul>
+      <p>Thank you for your contribution! 🙏</p>
+    `,
+  },
   removal: {
     subject: "TSC Membership Removal",
     content: (name, links, title, custom = {}) => `

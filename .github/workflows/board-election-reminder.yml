@@ -1,0 +1,78 @@
+# Reminds the Governance Board (GB) every April that the board election must be prepared.
+# GOVERNANCE.md requires a call for candidates at least 60 days before the election, so the reminder must come early.
+#
+# Who gets the reminder: everybody with `isBoardMember: true` in MAINTAINERS.yaml or AMBASSADORS_MEMBERS.yaml.
+# How: Slack DM and/or email. Emails are not stored in the repository, they are read from the Slack profile
+# (using the Slack ID from the YAML files), the same way as the vote notifications do.
+#
+# Test it before relying on it: Actions -> "Remind Governance Board about the election" -> Run workflow
+# (keep "dry_run" enabled to only see in the logs who would be notified).
+name: Remind Governance Board about the election
+
+on:
+  schedule:
+    # At 09:00 UTC on the 1st of April, every year (https://crontab.guru/#0_9_1_4_*)
+    - cron: '0 9 1 4 *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only print who would be notified, send nothing'
+        required: true
+        default: true
+        type: boolean
+      notification_method:
+        description: 'Which channel(s) to use'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - email
+          - slack
+          - both
+      only_github:
+        description: 'Testing: comma-separated GitHub handles, only they get the reminder (empty = whole board)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  remind-board:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+
+      # js-yaml is needed to read the YAML files, node-mailjet to send the emails
+      - name: Install dependencies
+        run: npm ci --omit=dev && npm install --no-save node-mailjet@6.0.9
+
+      - name: Send the reminder
+        env:
+          # Scheduled runs do not have inputs, so they always really send the reminder through both channels
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          NOTIFY_METHOD: ${{ github.event_name == 'workflow_dispatch' && inputs.notification_method || 'both' }}
+          ONLY_GITHUB: ${{ github.event_name == 'workflow_dispatch' && inputs.only_github || '' }}
+          SLACK_TOKEN: ${{ secrets.SLACK_DM_TSC }}
+          MAILJET_API_KEY: ${{ secrets.MAILJET_PUBLIC_KEY }}
+          MAILJET_API_SECRET: ${{ secrets.MAILJET_PRIVATE_KEY }}
+        run: node .github/scripts/governance_board/election_reminder.js
+
+      - name: Notify about failures
+        if: failure()
+        uses: rtCamp/action-slack-notify@33ca3be66c6f378fe1610fd1d5258632dbed5e58 # v2.4.0
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_CI_FAIL_NOTIFY }}
+          SLACK_TITLE: 🚨 Governance Board election reminder failed 🚨
+          SLACK_MESSAGE: 'Open the workflow run to see which members could not be notified: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+          MSG_MINIMAL: true

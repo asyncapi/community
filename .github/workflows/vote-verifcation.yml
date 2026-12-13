@@ -1,71 +1,47 @@
+# Only members of the Governance Board (GB) can start or cancel a vote.
+#
+# GitVote (the app that runs the votes, configured in .gitvote.yml) lets ANY repository collaborator
+# start a vote and it cannot be configured otherwise. That is why this workflow exists:
+#   - GB member writes `/vote`         -> the `vote` label is added
+#   - GB member writes `/cancel-vote`  -> the `vote` label is removed
+#   - anybody else writes `/vote`      -> an explanation is posted and the vote GitVote started is cancelled
+#   - anybody else writes `/cancel-vote` -> an explanation is posted (GitVote cancels before we can react)
+#
+# Who is a GB member is defined by `isBoardMember: true` in MAINTAINERS.yaml and AMBASSADORS_MEMBERS.yaml.
+# The logic lives in .github/scripts/governance_board/ (read the README there).
 name: Verification of the Vote
 
 on:
   issue_comment:
     types: [created]
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  verify-vote-command:
+    # Run only for comments that can contain a GitVote command, so we do not spend a runner on every comment.
+    # The exact command detection (the same as GitVote has) happens in the script.
+    if: >-
+      github.event.comment.user.type != 'Bot' &&
+      (contains(github.event.comment.body, '/vote') || contains(github.event.comment.body, '/cancel-vote'))
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify the person
-        id: verify_member
-        uses: ./.github/actions/verifyTSCMember
+      # The default branch is checked out, so the code that is executed cannot be changed from a pull request
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          authorName: "${{github.event.comment.user.login}}"
+          persist-credentials: false
 
-      - name: Checking the person authenticity.
-        if: (github.event.comment.body == '/vote') || (github.event.comment.body == '/cancel-vote')
-        uses: actions/github-script@v6
-        env:
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          ACTOR: ${{ github.actor }}
+      - name: Install dependencies
+        run: npm ci --omit=dev
+
+      - name: Verify the person and handle the command
+        uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GH_TOKEN_BOT_EVE }}
-          script : |
-               const isTSCMember = ${{ steps.verify_member.outputs.isTSCMember}}
-                  if(!isTSCMember) {
-                   const commentText = `Hi @${process.env.ACTOR}, since you are not a [TSC Member](https://www.asyncapi.com/community/tsc), you cannot start or stop voting. Please [read more about voting process](https://github.com/asyncapi/community/blob/master/voting.md)`;
-                   console.log(`User ❌ @${process.env.ACTOR} is not a TSC Member`);
-                   github.rest.issues.createComment({
-                     issue_number: context.issue.number,
-                     owner: context.repo.owner,
-                     repo: context.repo.repo,
-                    body: commentText
-                  });
-               } else if(process.env.ACTOR != 'git-vote[bot]') {
-                 console.log(`User ✅ @${process.env.ACTOR} is a TSC Member`);
-               } 
-
-      - name: Add the label
-        run: |
-         if [ "${{steps.verify_member.outputs.isTSCMember}}" == "true" ]; then
-          if [ "$COMMENT_BODY" == "/vote" ]; then
-            if [ "${{ github.event_name }}" != "pull_request" ]; then
-              gh issue edit "$ISSUE_NUMBER" --add-label "vote"
-            else
-              gh pr edit "$ISSUE_NUMBER" --add-label "vote"
-            fi
-          fi
-         fi
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_BOT_EVE }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-      - name: Remove the label
-        run: |
-         if [ "${{steps.verify_member.outputs.isTSCMember}}" == "true" ]; then
-          if [ "$COMMENT_BODY" == "/cancel-vote" ]; then
-            if [ "${{ github.event_name }}" != "pull_request" ]; then
-              gh issue edit "$ISSUE_NUMBER" --remove-label "vote"
-            else
-              gh pr edit "$ISSUE_NUMBER" --remove-label "vote"
-            fi
-          fi
-         fi
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_BOT_EVE }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          script: |
+            const run = require('./.github/scripts/governance_board/index.js');
+            await run({ github, context, core });
