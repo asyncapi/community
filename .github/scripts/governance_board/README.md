@@ -21,10 +21,14 @@ runs on every comment containing one of the commands:
 
 Details worth knowing:
 
-- Command detection ([`vote_commands.js`](./vote_commands.js)) is deliberately **broader** than GitVote's own
-  regex, never narrower. It is a security check, so it must catch everything GitVote would execute (alone on a
-  line, `/vote-<profile>`, any trailing Unicode whitespace such as `U+0085`, ...). Detecting a little more is harmless:
-  the person only gets an explanation, and a vote is cancelled only when GitVote really created one for them.
+- [`vote_commands.js`](./vote_commands.js) has two parsers, because GitVote is written in Rust and does not read text exactly like JavaScript:
+  - `detectVoteCommand` answers "could this comment start a vote?". It is used to stop people who are not on the board, so it is
+    deliberately **broader** than GitVote and never narrower (any line, extra trailing whitespace such as `U+0085` or `U+FEFF`, a
+    `/check-vote` or `/cancel-vote` line never hides a later `/vote`). Detecting a little too much is harmless: the person only gets an
+    explanation, and a vote is cancelled only when GitVote really created one for them.
+  - `selectGitVoteCommand` answers "which command does GitVote really run?" (the first command line, with GitVote's exact whitespace
+    rules). It is used for the `vote` label of board members, so the label follows what GitVote does: for `/check-vote` followed by
+    `/vote` GitVote runs only the first command, so no label is added.
 - If the explanation comment cannot be posted, the vote is still cancelled and the run then fails, so the failure is visible.
 - The bot cancels **only a vote created by the same person** (GitVote writes `**@user** has called for a vote`). If a
   legitimate GB vote is already running and somebody else writes `/vote`, GitVote answers "vote already in progress"

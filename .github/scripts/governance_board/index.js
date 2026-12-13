@@ -1,5 +1,5 @@
 const { loadBoardMembers, isBoardMember } = require('./members');
-const { parseVoteCommand } = require('./vote_commands');
+const { detectVoteCommand, selectGitVoteCommand } = require('./vote_commands');
 
 const VOTE_LABEL = 'vote';
 const GITVOTE_BOT = 'git-vote[bot]';
@@ -121,7 +121,7 @@ async function run({
     return 'ignored';
   }
 
-  const command = parseVoteCommand(comment.body);
+  const command = detectVoteCommand(comment.body);
   if (!command) {
     core.info('Comment has no /vote or /cancel-vote command');
     return 'ignored';
@@ -133,9 +133,12 @@ async function run({
   if (isBoardMember(actor, loadBoardMembers(rootDir))) {
     core.info(`User ✅ @${actor} is a Governance Board member`);
 
-    if (command.type === 'vote') {
+    // The label must follow what GitVote really runs, which can differ from what we detected: for example, in
+    // "/check-vote" followed by "/vote" GitVote runs only the first command, so no vote starts and no label is set.
+    const executed = selectGitVoteCommand(comment.body);
+    if (executed === 'vote') {
       await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [VOTE_LABEL] });
-    } else {
+    } else if (executed === 'cancel-vote') {
       try {
         await github.rest.issues.removeLabel({ owner, repo, issue_number, name: VOTE_LABEL });
       } catch (error) {
