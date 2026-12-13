@@ -21,8 +21,11 @@ runs on every comment containing one of the commands:
 
 Details worth knowing:
 
-- Command detection copies the regex of GitVote ([`vote_commands.js`](./vote_commands.js)), so a command is
-  guarded in exactly the cases GitVote would execute it (alone on a line, `/vote-<profile>`, ...).
+- Command detection ([`vote_commands.js`](./vote_commands.js)) is deliberately **broader** than GitVote's own
+  regex, never narrower. It is a security check, so it must catch everything GitVote would execute (alone on a
+  line, `/vote-<profile>`, any trailing Unicode whitespace such as `U+0085`, ...). Detecting a little more is harmless:
+  the person only gets an explanation, and a vote is cancelled only when GitVote really created one for them.
+- If the explanation comment cannot be posted, the vote is still cancelled and the run then fails, so the failure is visible.
 - The bot cancels **only a vote created by the same person** (GitVote writes `**@user** has called for a vote`). If a
   legitimate GB vote is already running and somebody else writes `/vote`, GitVote answers "vote already in progress"
   and the running vote is left alone.
