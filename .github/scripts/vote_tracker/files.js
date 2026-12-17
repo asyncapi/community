@@ -84,7 +84,7 @@ function extractLeadingComments(raw) {
 
 /**
  * Sets isTscMember: false for the given github handles in a YAML list file.
- * Works for both MAINTAINERS.yaml and TSC_BOARD_MEMBERS.yaml.
+ * Works for MAINTAINERS.yaml, AMBASSADORS_MEMBERS.yaml, and TSC_BOARD_MEMBERS.yaml.
  * Preserves any leading file comments (e.g. auto-generated warnings).
  *
  * @param {string} filePath

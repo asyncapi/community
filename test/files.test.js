@@ -162,6 +162,34 @@ describe("setIsTscMemberFalse", () => {
     expect(readFile).not.toHaveBeenCalled();
     expect(writeFile).not.toHaveBeenCalled();
   });
+
+  it("clears isTscMember in an ambassador-style list", async () => {
+    const raw = `  - name: "Dana Cole"
+    github: "dana"
+    isTscMember: true
+    tscMemberSince: "2025-05-28"
+    contributions:
+      - type: "talk"
+        title: "Example"
+  - name: "Other"
+    github: "other"
+    isTscMember: true
+    tscMemberSince: "2024-01-01"
+`;
+    readFile.mockResolvedValue(raw);
+
+    await setIsTscMemberFalse("AMBASSADORS_MEMBERS.yaml", ["Dana"]);
+
+    const written = writeFile.mock.calls[0][1];
+    const parsed = yaml.load(written);
+    const dana = parsed.find((m) => m.github === "dana");
+    const other = parsed.find((m) => m.github === "other");
+    expect(dana.isTscMember).toBe(false);
+    expect(dana.tscMemberSince).toBeUndefined();
+    expect(dana.contributions).toEqual([{ type: "talk", title: "Example" }]);
+    expect(other.isTscMember).toBe(true);
+    expect(other.tscMemberSince).toBe("2024-01-01");
+  });
 });
 
 // ---------------------------------------------------------------------------

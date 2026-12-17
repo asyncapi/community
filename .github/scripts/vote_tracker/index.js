@@ -14,6 +14,7 @@ const { jsonToMarkdownTable } = require("./markdownTable");
 const VOTE_TRACKING_FILE = path.join("voteTrackingFile.json");
 const TSC_BOARD_MEMBERS_FILE = "TSC_BOARD_MEMBERS.yaml";
 const MAINTAINERS_FILE = "MAINTAINERS.yaml";
+const AMBASSADORS_FILE = "AMBASSADORS_MEMBERS.yaml";
 const EMERITUS_FILE = "Emeritus.yaml";
 const MARKDOWN_OUTPUT_FILE = "docs/020-governance-and-policies/TSC_VOTING_OVERVIEW.md";
 
@@ -25,8 +26,9 @@ const MARKDOWN_OUTPUT_FILE = "docs/020-governance-and-policies/TSC_VOTING_OVERVI
  * TSC_VOTING_OVERVIEW.md from scratch using only the current TSC members.
  *
  * Members inactive for the last 3 consecutive voting rounds are automatically
- * moved to emeritus: isTscMember is set to false in both MAINTAINERS.yaml and
- * TSC_BOARD_MEMBERS.yaml, and their github handle is appended to Emeritus.yaml.
+ * moved to emeritus: isTscMember is set to false in MAINTAINERS.yaml,
+ * AMBASSADORS_MEMBERS.yaml, and TSC_BOARD_MEMBERS.yaml, and their github
+ * handle is appended to Emeritus.yaml.
  *
  * Called from the vote-tracker GitHub Actions workflow with:
  *   await script({ github, context });
@@ -89,8 +91,8 @@ module.exports = async ({ github, context, orgName: orgOverride, repoName: repoO
         console.log(`  → ${member.name}: ${member._inactivityReason}`);
       }
 
-      // Set isTscMember: false in both source-of-truth and the generated file
       await setIsTscMemberFalse(MAINTAINERS_FILE, handles);
+      await setIsTscMemberFalse(AMBASSADORS_FILE, handles);
       await setIsTscMemberFalse(TSC_BOARD_MEMBERS_FILE, handles);
       await addToEmeritus(EMERITUS_FILE, handles);
 
