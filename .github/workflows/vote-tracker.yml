@@ -41,7 +41,8 @@ jobs:
             - `docs/020-governance-and-policies/TSC_VOTING_OVERVIEW.md` — regenerated markdown table
 
             If any TSC member was inactive in the **last 3 consecutive votes**, this PR also includes:
-            - `MAINTAINERS.yaml` — `isTscMember` set to `false` for inactive members
+            - `MAINTAINERS.yaml` — `isTscMember` set to `false` for inactive maintainers
+            - `AMBASSADORS_MEMBERS.yaml` — `isTscMember` set to `false` for inactive ambassadors
             - `TSC_BOARD_MEMBERS.yaml` — `isTscMember` set to `false` for inactive members
             - `Emeritus.yaml` — inactive member handles appended to `emeritus_tsc`
 
