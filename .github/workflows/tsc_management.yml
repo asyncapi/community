@@ -1,135 +1,120 @@
 name: TSC Management Workflow
 
+# The GitHub team is reconciled to whoever is a TSC member on master right now.
+# A missed or failed run is repaired by the next push or by running this workflow by hand.
+# A pull request cannot start it or read its secrets.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches:
+      - master
     paths:
       - 'TSC_BOARD_MEMBERS.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tsc-members-sync
+  cancel-in-progress: true
 
 jobs:
-  detect_tsc_membership_changes:
-    if: github.event.pull_request.merged
-    name: Update TSC Member
+  sync_tsc_team:
+    if: github.ref == 'refs/heads/master'
+    name: Sync TSC team with master
     runs-on: ubuntu-latest
-
+    outputs:
+      added: ${{ steps.sync.outputs.added }}
+      removed: ${{ steps.sync.outputs.removed }}
     steps:
-      - name: Checkout main branch
-        uses: actions/checkout@v2
+      - name: Checkout master
+        uses: actions/checkout@v4
         with:
           ref: master
-          path: community-main
-
-      - name: Checkout one commit before last one
-        uses: actions/checkout@v2
-        with:
-          fetch-depth: 2
-          ref: master
-          path: community
-
-      - run: cd community && git checkout HEAD^
+          persist-credentials: false
 
       - name: Install js-yaml
         run: npm install js-yaml@4.1.0
 
-      - name: Compare files
-        id: compare-files
-        uses: actions/github-script@v6
-        with:
-          script: |
-            const fs = require('fs');
-            const yaml = require('js-yaml');
-
-            const mainFile = yaml.load(fs.readFileSync('./community-main/TSC_BOARD_MEMBERS.yaml', 'utf8'));
-            const prFile = yaml.load(fs.readFileSync('./community/TSC_BOARD_MEMBERS.yaml', 'utf8')); 
-
-            // Variables to store the updated value and GitHub user
-            let updatedMaintainers = [];
-            let updatedValue;
-
-            // Function to check if isTscMember value has changed
-            function hasIsTscMemberChanged(maintainerGithub) {
-                const mainMaintainer = mainFile.find(m => m.github === maintainerGithub);
-                const prMaintainer = prFile.find(m => m.github === maintainerGithub);
-            
-                core.info(`Checking for ${maintainerGithub}`);
-            
-                if (!mainMaintainer || !prMaintainer) {
-                    console.error('Maintainer not found:', maintainerGithub);
-                    return;
-                }
-            
-                core.info(`${maintainerGithub} in mainFile has isTscMember as: ${mainMaintainer.isTscMember}`);
-                core.info(`${maintainerGithub} in prFile has isTscMember as: ${prMaintainer.isTscMember}`);
-            
-                if (mainMaintainer.isTscMember !== prMaintainer.isTscMember) {
-                    updatedMaintainers.push({ githubUser: maintainerGithub, updatedValue: mainMaintainer.isTscMember });
-                    updatedValue = mainMaintainer.isTscMember;
-                    core.info(`isTscMember value changed for ${maintainerGithub}: ${updatedValue}`);
-                }
-            }
-
-            // Loop over all maintainers and find the changes
-            mainFile.forEach(maintainer => hasIsTscMemberChanged(maintainer.github));
-            
-            // Log final results
-            core.info(`Final updatedValue: ${updatedValue}`);
-            core.info(`Final updatedMaintainers: ${JSON.stringify(updatedMaintainers, null, 2)}`);
-            
-            // Set outputs
-            core.setOutput("updatedValue", updatedValue);
-            core.setOutput("updatedMaintainers", JSON.stringify(updatedMaintainers));
-    outputs: 
-      updatedValue: ${{ steps.compare-files.outputs.updatedValue }}
-      updatedMaintainers: ${{ steps.compare-files.outputs.updatedMaintainers }}
-
-  add_tsc_member:
-    needs: detect_tsc_membership_changes
-    if: needs.detect_tsc_membership_changes.outputs.updatedValue == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Add new TSC members to the team
+      - name: Make the tsc_members team match the current TSC list
+        id: sync
         uses: actions/github-script@v6
         with:
           github-token: ${{ secrets.GH_TOKEN_ORG_ADMIN }}
           script: |
-            const newTscMembers = ${{ needs.detect_tsc_membership_changes.outputs.updatedMaintainers }};
-            for (const tscMember of newTscMembers) {
+            const fs = require('fs');
+            const yaml = require('js-yaml');
+
+            const members = yaml.load(fs.readFileSync('TSC_BOARD_MEMBERS.yaml', 'utf8'));
+            if (!Array.isArray(members)) {
+              core.setFailed('TSC_BOARD_MEMBERS.yaml is not a list. The team was not changed.');
+              return;
+            }
+
+            const desired = new Map();
+            for (const member of members) {
+              if (!member || member.isTscMember !== true || !member.github) continue;
+              const login = String(member.github).trim();
+              if (login) desired.set(login.toLowerCase(), login);
+            }
+            if (desired.size === 0) {
+              core.setFailed('No current TSC members in TSC_BOARD_MEMBERS.yaml. The team was not changed.');
+              return;
+            }
+
+            const team = await github.paginate(github.rest.teams.listMembersInOrg, {
+              org: 'asyncapi',
+              team_slug: 'tsc_members',
+              per_page: 100,
+            });
+            const current = new Map(team.map((user) => [user.login.toLowerCase(), user.login]));
+
+            const toAdd = [...desired.entries()].filter(([key]) => !current.has(key)).map(([, login]) => login);
+            const toRemove = [...current.entries()].filter(([key]) => !desired.has(key)).map(([, login]) => login);
+            core.info(`TSC members on master: ${desired.size}. Team members: ${current.size}.`);
+            core.info(`Add: ${toAdd.join(', ') || 'none'}`);
+            core.info(`Remove: ${toRemove.join(', ') || 'none'}`);
+
+            const failures = [];
+            const added = [];
+            const removed = [];
+            for (const login of toAdd) {
               try {
-                await github.request('PUT /orgs/asyncapi/teams/tsc_members/memberships/{username}', {
-                  username: tscMember.githubUser
-                });
-                core.info(`Successfully added ${tscMember.githubUser} to the team.`);
+                await github.request('PUT /orgs/asyncapi/teams/tsc_members/memberships/{username}', { username: login });
+                added.push(login);
+                core.info(`Added ${login}`);
               } catch (error) {
-                core.setFailed(`Failed to add ${tscMember.githubUser} to the team: ${error.message}`);
+                failures.push(`add ${login}: ${error.message}`);
               }
             }
-    outputs:
-      newTscMember: ${{ needs.detect_tsc_membership_changes.outputs.updatedMaintainers }}
+            for (const login of toRemove) {
+              try {
+                await github.request('DELETE /orgs/asyncapi/teams/tsc_members/memberships/{username}', { username: login });
+                removed.push(login);
+                core.info(`Removed ${login}`);
+              } catch (error) {
+                failures.push(`remove ${login}: ${error.message}`);
+              }
+            }
+
+            core.setOutput('added', JSON.stringify(added));
+            core.setOutput('removed', JSON.stringify(removed));
+            if (failures.length > 0) {
+              core.setFailed(failures.join('\n'));
+            }
 
   display_message:
-    needs: add_tsc_member
-    if: needs.add_tsc_member.outputs.newTscMember != ''
+    needs: sync_tsc_team
+    if: github.ref == 'refs/heads/master' && needs.sync_tsc_team.result != 'cancelled' && needs.sync_tsc_team.outputs.added != '[]'
     runs-on: ubuntu-latest
     steps:
-      - name: Filter GitHub users with updatedValue
-        id: filter_users
-        uses: actions/github-script@v6
-        with:
-          github-token: ${{ secrets.GH_TOKEN }}
-          script: |
-            const newTscMembers = JSON.parse('${{ needs.add_tsc_member.outputs.newTscMember }}');
-            const filteredUsers = newTscMembers.filter(user => user.updatedValue === true).map(user => user.githubUser);
-            core.setOutput('filteredUsers', JSON.stringify(filteredUsers));
-
       - name: Display welcome message to new TSC members
-        if: steps.filter_users.outputs.filteredUsers != '[]'
         uses: actions/github-script@v6
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-            const newTscMembers = ${{ steps.filter_users.outputs.filteredUsers }};
-            console.log(`New TSC members: ${newTscMembers}`);
-            const welcomeMessage = newTscMembers.map(tscMember => {
+            const added = ${{ needs.sync_tsc_team.outputs.added }};
+            const welcomeMessage = added.map(tscMember => {
                 return `@${tscMember.trim().replace(/^@/, '')} Welcome to the AsyncAPI Initiative's TSC Teams!
                 We value your expertise and look forward to collaborating with you. Feel free to engage in discussions and share your ideas with the TSC.
                 If you have any questions, reach out on Slack or comment on this pull request.
@@ -141,36 +126,19 @@ jobs:
             }).join('\n\n');
 
             const { owner, repo } = context.repo;
-            const { number: issue_number } = context.issue;
-            github.rest.issues.createComment({ owner, repo, issue_number, body: welcomeMessage });
-
-  remove_tsc_member:
-    needs: detect_tsc_membership_changes
-    if: needs.detect_tsc_membership_changes.outputs.updatedValue == 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Remove TSC members from the team
-        uses: actions/github-script@v6
-        with:
-          github-token: ${{ secrets.GH_TOKEN_ORG_ADMIN }}
-          script: |
-            const removedMaintainers = ${{ needs.detect_tsc_membership_changes.outputs.updatedMaintainers }};
-            for (const maintainer of removedMaintainers) {
-              try {
-                await github.request('DELETE /orgs/asyncapi/teams/tsc_members/memberships/{username}', {
-                  username: maintainer.githubUser
-                });
-                core.info(`Successfully removed ${maintainer.githubUser} from the team.`);
-              } catch (error) {
-                core.setFailed(`Failed to remove ${maintainer.githubUser} from the team: ${error.message}`);
-              }
+            const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner, repo, commit_sha: context.sha
+            });
+            const pr = pulls.find((pull) => pull.merged_at) || pulls[0];
+            if (!pr) {
+              core.info('No pull request associated with this commit. Skipping the welcome comment.');
+              return;
             }
-    outputs:
-      removedMaintainers: ${{ needs.detect_tsc_membership_changes.outputs.updatedMaintainers }}
+            await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body: welcomeMessage });
 
   remove_tsc_goodbye:
-    needs: remove_tsc_member
-    if: needs.remove_tsc_member.outputs.removedMaintainers != ''
+    needs: sync_tsc_team
+    if: github.ref == 'refs/heads/master' && needs.sync_tsc_team.result != 'cancelled' && needs.sync_tsc_team.outputs.removed != '[]'
     runs-on: ubuntu-latest
     steps:
       - name: Display goodbye message to removed TSC members
@@ -178,29 +146,36 @@ jobs:
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-            const removedMaintainers = JSON.parse('${{ needs.remove_tsc_member.outputs.removedMaintainers }}');
-            const removedTscMembers = removedMaintainers.map(maintainer => maintainer.githubUser);
-
-            // Goodbye message to removed TSC members
-            const tscMessages = removedTscMembers.map(tscMember => {
+            const removed = ${{ needs.sync_tsc_team.outputs.removed }};
+            const tscMessages = removed.map(tscMember => {
               return `@${tscMember.trim().replace(/^@/, '')} We would like to express our gratitude for your contributions as a member of the Technical Steering Committee at the AsyncAPI Initiative. Your efforts have been immensely valuable to us, and we truly appreciate your dedication. Thank you once again, and we wish you all the best in your future endeavors!\n\n`;
             });
 
             const { owner, repo } = context.repo;
-            const { number: issue_number } = context.issue;
+            const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner, repo, commit_sha: context.sha
+            });
+            const pr = pulls.find((pull) => pull.merged_at) || pulls[0];
+            if (!pr) {
+              core.info('No pull request associated with this commit. Skipping the goodbye comment.');
+              return;
+            }
             for (const message of tscMessages) {
-              github.rest.issues.createComment({ owner, repo, issue_number, body: message });
+              await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body: message });
             }
 
   update_emeritus:
-    needs: remove_tsc_member
-    if: needs.remove_tsc_member.outputs.removedMaintainers != ''
+    needs: sync_tsc_team
+    if: github.ref == 'refs/heads/master' && needs.sync_tsc_team.result != 'cancelled' && needs.sync_tsc_team.outputs.removed != '[]'
     runs-on: ubuntu-latest
     env:
       GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          persist-credentials: false
 
       - name: Add Former TSC members to Emeritus.yaml and print
         uses: actions/github-script@v6
@@ -209,29 +184,22 @@ jobs:
             const fs = require('fs');
             const path = './Emeritus.yaml';
 
-            // Read the current content of the file
-            let content = fs.readFileSync(path, 'utf8').trim(); // remove any trailing whitespaces
+            let content = fs.readFileSync(path, 'utf8').trim();
+            const removed = ${{ needs.sync_tsc_team.outputs.removed }};
 
-            // Parse the removedMaintainers JSON string to an array of objects
-            const removedMaintainers = JSON.parse('${{ needs.remove_tsc_member.outputs.removedMaintainers }}');
-
-            // Extract existing names from the file
             const existingNames = new Set(
               content
                 .split('\n')
-                .map(line => line.trim().replace('- ', '')) // Normalize names
-                .filter(line => line && !line.startsWith('#') && !line.includes(':')) // Filter out comments and section headers
+                .map(line => line.trim().replace('- ', ''))
+                .filter(line => line && !line.startsWith('#') && !line.includes(':'))
             );
 
-            // Filter maintainers who should be added and are not already in the list
-            const removedTscMembers = removedMaintainers
-              .filter(maintainer => maintainer.updatedValue === false)
-              .map(maintainer => maintainer.githubUser.trim())
-              .filter(name => !existingNames.has(name)) // Ensure name is not already in the list
-              .map(name => `  - ${name}`) // Format for YAML
+            const removedTscMembers = removed
+              .map(name => name.trim())
+              .filter(name => !existingNames.has(name))
+              .map(name => `  - ${name}`)
               .join('\n');
 
-            // Append new maintainers if there are any new ones
             if (removedTscMembers) {
               content = content + '\n' + removedTscMembers;
               fs.writeFileSync(path, content);
@@ -239,7 +207,7 @@ jobs:
             } else {
               console.log('No new names to add. Emeritus TSC already in the list.');
             }
-      
+
       - name: Config git
         run: |
           git config --global user.name asyncapi-bot
@@ -269,8 +237,8 @@ jobs:
           gh pr create --title "docs(community): update latest emeritus list" --body "Updated Emeritus list is available and this PR introduces changes with latest information about Emeritus" --head update-emeritus-${{ github.run_id }}
 
   notify_slack_on_failure:
-    if: always() && (needs.detect_tsc_membership_changes.result == 'failure' || needs.add_tsc_member.result == 'failure' || needs.display_message.result == 'failure' || needs.update_emeritus.result == 'failure' || needs.remove_tsc_member.result == 'failure' || needs.remove_tsc_goodbye.result == 'failure')
-    needs: [detect_tsc_membership_changes,  add_tsc_member, display_message, update_emeritus,remove_tsc_goodbye, remove_tsc_member]
+    if: always() && (needs.sync_tsc_team.result == 'failure' || needs.display_message.result == 'failure' || needs.update_emeritus.result == 'failure' || needs.remove_tsc_goodbye.result == 'failure')
+    needs: [sync_tsc_team, display_message, update_emeritus, remove_tsc_goodbye]
     runs-on: ubuntu-latest
     steps:
     - name: Report workflow run status to Slack
@@ -278,5 +246,5 @@ jobs:
       env:
         SLACK_WEBHOOK: ${{secrets.SLACK_CI_FAIL_NOTIFY}}
         SLACK_TITLE: 🚨 TSC Management Workflow failed 🚨
-        SLACK_MESSAGE: Failed to post a message to new TSC member
+        SLACK_MESSAGE: Failed to sync the TSC members team with master
         MSG_MINIMAL: true
