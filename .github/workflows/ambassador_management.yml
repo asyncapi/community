@@ -6,73 +6,85 @@ on:
     paths:
       - 'AMBASSADORS_MEMBERS.yaml'
 
+# SECURITY: runs on pull_request_target with access to GH_TOKEN_ORG_ADMIN (org
+# membership management). It must never check out or execute the PR author's code,
+# and no attacker-influenced value may be interpolated into a run/script body.
+# Both file versions are read through the API from the BASE repo (the PR is already
+# merged, so the merge commit is in base history); ambassador lists flow between
+# steps only via env vars; usernames are validated before any org API call.
+permissions: {}
+
 jobs:
   detect_ambassador_changes:
     if: github.event.pull_request.merged
     name: Update Ambassadors Members
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read # read AMBASSADORS_MEMBERS.yaml at base and merge commits via the API
     steps:
-      - name: Checkout base commit
-        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: community-main
+          node-version: '24.18.0'
 
-      - name: Checkout head commit
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: community
-
-      - name: Install js-yaml
-        run: npm install js-yaml@4.1.0
+      - name: Install js-yaml (no scripts)
+        run: npm install --ignore-scripts js-yaml@4.1.0
 
       - name: Compare files
         id: compare-files
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const fs = require('fs');
             const yaml = require('js-yaml');
 
-            const currentAmbassadors = yaml.load(fs.readFileSync('./community-main/AMBASSADORS_MEMBERS.yaml', 'utf8'));
-            const prAmbassadors = yaml.load(fs.readFileSync('./community/AMBASSADORS_MEMBERS.yaml', 'utf8'));
+            // GitHub username: 1-39 chars, alphanumeric or single hyphens, no leading/
+            // trailing hyphen. Anything else is rejected so it can never reach an org
+            // API call or downstream step.
+            const USERNAME_RE = /^[a-zA-Z\d](?:[a-zA-Z\d]|-(?=[a-zA-Z\d])){0,38}$/;
+
+            async function readYaml(ref) {
+              const res = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: 'AMBASSADORS_MEMBERS.yaml',
+                ref,
+              });
+              return yaml.load(Buffer.from(res.data.content, 'base64').toString('utf8'));
+            }
+
+            const pr = context.payload.pull_request;
+            // Both versions come from the trusted base repo: the base commit and the
+            // merge commit. The fork is never contacted.
+            const currentAmbassadors = await readYaml(pr.base.sha);
+            const prAmbassadors = await readYaml(pr.merge_commit_sha);
 
             const added = prAmbassadors.filter(
-              (newObj) => !currentAmbassadors.some((oldObj) => oldObj.github === newObj.github)
+              (n) => !currentAmbassadors.some((o) => o.github === n.github)
             );
             const removed = currentAmbassadors.filter(
-              (oldObj) => !prAmbassadors.some((newObj) => newObj.github === oldObj.github)
+              (o) => !prAmbassadors.some((n) => n.github === o.github)
             );
 
-            if (added.length > 0) {
-              core.setOutput("newAmbassadors", added.map((obj) => obj.github).join(","));
-            } else {
-              core.setOutput("newAmbassadors", "");
+            function toCleanList(objs, label) {
+              const names = objs.map((o) => o.github);
+              const bad = names.filter((u) => !USERNAME_RE.test(u));
+              if (bad.length > 0) {
+                core.setFailed(`Refusing to proceed: invalid GitHub username(s) in ${label}: ${bad.join(', ')}`);
+                return '';
+              }
+              return names.join(',');
             }
 
-            if (removed.length > 0) {
-              core.setOutput("removedAmbassadors", removed.map((obj) => obj.github).join(","));
-            } else {
-              core.setOutput("removedAmbassadors", "");
-            }
+            core.setOutput('newAmbassadors', added.length ? toCleanList(added, 'added') : '');
+            core.setOutput('removedAmbassadors', removed.length ? toCleanList(removed, 'removed') : '');
 
-            // Log information for debugging
-            core.info('Ambassadors in main branch:\n' + yaml.dump(currentAmbassadors));
-            core.info('Location of Ambassadors in main branch:');
-            core.info(fs.realpathSync('./community-main/AMBASSADORS_MEMBERS.yaml'));
-            core.info('Ambassadors in PR branch:\n' + yaml.dump(prAmbassadors));
-            core.info('Location of Ambassadors in PR branch:');
-            core.info(fs.realpathSync('./community/AMBASSADORS_MEMBERS.yaml'));
-
-      - name: Debug newAmbassadors output
+      - name: Debug outputs
+        env:
+          NEW_AMBASSADORS: ${{ steps.compare-files.outputs.newAmbassadors }}
+          REMOVED_AMBASSADORS: ${{ steps.compare-files.outputs.removedAmbassadors }}
         run: |
-          echo "newAmbassadors = ${{ steps.compare-files.outputs.newAmbassadors }}"
-
-      - name: Debug removedAmbassadors output
-        run: |
-          echo "removedAmbassadors = ${{ steps.compare-files.outputs.removedAmbassadors }}"
+          echo "newAmbassadors = ${NEW_AMBASSADORS}"
+          echo "removedAmbassadors = ${REMOVED_AMBASSADORS}"
 
     outputs:
       newAmbassadors: ${{ steps.compare-files.outputs.newAmbassadors }}
@@ -82,18 +94,21 @@ jobs:
     needs: detect_ambassador_changes
     if: needs.detect_ambassador_changes.outputs.newAmbassadors != ''
     runs-on: ubuntu-latest
+    permissions: {} # acts only through the GH_TOKEN_ORG_ADMIN PAT
     steps:
       - name: Invite new ambassadors to the organization
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEW_AMBASSADORS: ${{ needs.detect_ambassador_changes.outputs.newAmbassadors }}
         with:
           github-token: ${{ secrets.GH_TOKEN_ORG_ADMIN }}
           script: |
-            const newAmbassadors = '${{ needs.detect_ambassador_changes.outputs.newAmbassadors }}'.split(',');
+            const newAmbassadors = process.env.NEW_AMBASSADORS.split(',').filter(Boolean);
             for (const ambassador of newAmbassadors) {
               try {
                 await github.request('PUT /orgs/{org}/memberships/{username}', {
                   org: 'asyncapi',
-                  username: ambassador
+                  username: ambassador,
                 });
               } catch (error) {
                 core.setFailed(`Failed to add ${ambassador} to the organization: ${error.message}`);
@@ -101,17 +116,19 @@ jobs:
             }
 
       - name: Add new ambassadors to the team
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEW_AMBASSADORS: ${{ needs.detect_ambassador_changes.outputs.newAmbassadors }}
         with:
           github-token: ${{ secrets.GH_TOKEN_ORG_ADMIN }}
           script: |
-            const newAmbassadors = '${{ needs.detect_ambassador_changes.outputs.newAmbassadors }}'.split(',');
+            const newAmbassadors = process.env.NEW_AMBASSADORS.split(',').filter(Boolean);
             for (const ambassador of newAmbassadors) {
               try {
                 await github.request('PUT /orgs/{org}/teams/{team_slug}/memberships/{username}', {
                   org: 'asyncapi',
                   team_slug: 'ambassadors',
-                  username: ambassador
+                  username: ambassador,
                 });
               } catch (error) {
                 core.setFailed(`Failed to add ${ambassador} to the team: ${error.message}`);
@@ -119,44 +136,50 @@ jobs:
             }
 
     outputs:
-      newAmbassadors: ${{needs.detect_ambassador_changes.outputs.newAmbassadors }}
+      newAmbassadors: ${{ needs.detect_ambassador_changes.outputs.newAmbassadors }}
 
   display_message:
     needs: add_ambassador
     if: needs.add_ambassador.outputs.newAmbassadors != ''
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # comment on the merged PR
     steps:
       - name: Display welcome message for new ambassadors
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEW_AMBASSADORS: ${{ needs.add_ambassador.outputs.newAmbassadors }}
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-            const newAmbassadors = "${{ needs.add_ambassador.outputs.newAmbassadors }}".split(",");
+            const newAmbassadors = process.env.NEW_AMBASSADORS.split(',').filter(Boolean);
             console.log(`New ambassadors: ${newAmbassadors}`);
-            const welcomeMessage = newAmbassadors.map((ambassador) => `@${ambassador.trim().replace(/^@/, '')} We invited you to join the AsyncAPI organization, and you are added to the team that lists all Ambassadors.\n
-
-            Welcome aboard! We are excited to have you as part of the team.`).join("\n");
-
+            const welcomeMessage = newAmbassadors
+              .map((a) => `@${a.trim().replace(/^@/, '')} We invited you to join the AsyncAPI organization, and you are added to the team that lists all Ambassadors.\n\nWelcome aboard! We are excited to have you as part of the team.`)
+              .join('\n');
             const { owner, repo } = context.repo;
-            const { number: issue_number } = context.issue;
+            const issue_number = context.issue.number;
             await github.rest.issues.createComment({ owner, repo, issue_number, body: welcomeMessage });
 
   remove_ambassador:
     needs: detect_ambassador_changes
     if: needs.detect_ambassador_changes.outputs.removedAmbassadors != ''
     runs-on: ubuntu-latest
+    permissions: {} # acts only through the GH_TOKEN_ORG_ADMIN PAT
     steps:
       - name: Remove ambassadors from the organization
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REMOVED_AMBASSADORS: ${{ needs.detect_ambassador_changes.outputs.removedAmbassadors }}
         with:
           github-token: ${{ secrets.GH_TOKEN_ORG_ADMIN }}
           script: |
-            const removedAmbassadors = '${{ needs.detect_ambassador_changes.outputs.removedAmbassadors }}'.split(',');
+            const removedAmbassadors = process.env.REMOVED_AMBASSADORS.split(',').filter(Boolean);
             for (const ambassador of removedAmbassadors) {
               try {
                 await github.request('DELETE /orgs/{org}/memberships/{username}', {
                   org: 'asyncapi',
-                  username: ambassador
+                  username: ambassador,
                 });
                 core.info(`Successfully removed ${ambassador} from the organization.`);
               } catch (error) {
@@ -175,84 +198,71 @@ jobs:
     needs: remove_ambassador
     if: needs.remove_ambassador.outputs.removedAmbassadors != ''
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # comment on the merged PR
     steps:
       - name: Display goodbye message to removed ambassadors
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REMOVED_AMBASSADORS: ${{ needs.remove_ambassador.outputs.removedAmbassadors }}
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-              const removedAmbassadors = "${{ needs.remove_ambassador.outputs.removedAmbassadors }}".split(",");
-
-              // Goodbye message to removed ambassadors
-              const combinedMessages = removedAmbassadors.map((ambassador) => {
-                return `@${ambassador.trim().replace(/^@/, '')} We would like to express our gratitude for your work as an Ambassador of AsyncAPI Initiative. Your efforts have been immensely valuable to us, and we truly appreciate your dedication. Thank you once again, and we wish you all the best in your future endeavors!\n\n`;
-              });
-
-              const { owner, repo } = context.repo;
-              const { number: issue_number } = context.issue;
-              for (const message of combinedMessages) {
-                  await github.rest.issues.createComment({ owner, repo, issue_number, body: message });
-              }
+            const removedAmbassadors = process.env.REMOVED_AMBASSADORS.split(',').filter(Boolean);
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            for (const ambassador of removedAmbassadors) {
+              const body = `@${ambassador.trim().replace(/^@/, '')} We would like to express our gratitude for your work as an Ambassador of AsyncAPI Initiative. Your efforts have been immensely valuable to us, and we truly appreciate your dedication. Thank you once again, and we wish you all the best in your future endeavors!\n\n`;
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
 
   update_emeritus:
     needs: remove_ambassador
     if: needs.remove_ambassador.outputs.removedAmbassadors != ''
     runs-on: ubuntu-latest
-    env:
-      GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+    permissions:
+      contents: read # the branch push + PR use the GH_TOKEN PAT, not GITHUB_TOKEN
     steps:
-      - name: Check out code
-        uses: actions/checkout@v4
+      # This job touches only the trusted base repo (its own checkout). It does not
+      # check out the PR head, and the removed-ambassador list is passed via env.
+      - name: Check out base repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install js-yaml
-        run: npm install js-yaml@4.1.0
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.18.0'
 
-      - name: Add Former Ambassador to Emeritus.yaml and print
-        uses: actions/github-script@v7
+      - name: Install js-yaml (no scripts)
+        run: npm install --ignore-scripts js-yaml@4.1.0
+
+      - name: Add former ambassadors to Emeritus.yaml
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REMOVED_AMBASSADORS: ${{ needs.remove_ambassador.outputs.removedAmbassadors }}
         with:
           script: |
             const fs = require('fs');
             const yaml = require('js-yaml');
             const path = './Emeritus.yaml';
+            const content = fs.readFileSync(path, 'utf8').trim();
 
-            const yamlContent = [];
-
-            // Read the current content of the file
-            const content = fs.readFileSync(path, 'utf8').trim(); // remove any trailing whitespaces
-
-            // Parse the removedAmbassadors comma-separated string to an array
-            const removedAmbassadors = '${{ needs.remove_ambassador.outputs.removedAmbassadors }}'
+            const removedAmbassadors = process.env.REMOVED_AMBASSADORS
               .split(',')
-              .map((ambassador) => ambassador.trim())
+              .map((a) => a.trim())
               .filter(Boolean);
 
-            // Strip the first line that contains a comment
-            yamlContent[0] = content
-              .split('\n')
-              .filter((line) => line && line.startsWith('#'));
+            const comment = content.split('\n').filter((line) => line && line.startsWith('#'));
+            const data = yaml.load(content);
+            const existing = new Set(data.emeritus_ambassadors);
+            const toAdd = removedAmbassadors.filter((a) => !existing.has(a));
 
-            // Get the actual YAML data
-            yamlContent[1] = yaml.load(content);
-
-            // Extract existing names of Emeritus Ambassadors from the file
-            const existingEmeritusAmbassadors = new Set(yamlContent[1].emeritus_ambassadors);
-
-            // Filter ambassadors who should be added and are not already in the list
-            const emeritusAmbassadorsDiffList = removedAmbassadors.filter(
-              (ambassador) => !existingEmeritusAmbassadors.has(ambassador),
-            );
-
-            // Append new ambassadors if there are any new ones
-            if (emeritusAmbassadorsDiffList.length > 0) {
-              yamlContent[1].emeritus_ambassadors.push(...emeritusAmbassadorsDiffList);
-
-              // Merge the comment and the programmatically changed YAML into new content
-              // that will be written to `Emeritus.yaml`
-              const newContent = `${yamlContent[0].join('\n')}\n\n${yaml.dump(yamlContent[1])}`;
-
-              // Write the new content back into the YAML file
+            if (toAdd.length > 0) {
+              data.emeritus_ambassadors.push(...toAdd);
+              const newContent = `${comment.join('\n')}\n\n${yaml.dump(data)}`;
               fs.writeFileSync(path, newContent);
-
               console.log('Updated Emeritus.yaml:\n', fs.readFileSync(path, 'utf8'));
             } else {
               console.log('No new names to add. Emeritus Ambassador is already in the list.');
@@ -260,37 +270,39 @@ jobs:
 
       - name: Config git
         run: |
-          git config --global user.name asyncapi-bot
-          git config --global user.email info@asyncapi.io
+          git config user.name asyncapi-bot
+          git config user.email info@asyncapi.io
 
-      - name: Create new branch
+      - name: Create branch, commit, push and open PR
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          git checkout -b update-emeritus-${{ github.run_id }}
-
-      - name: Commit and push
-        run: |
+          set -euo pipefail
+          BRANCH="update-emeritus-${RUN_ID}"
+          git checkout -b "$BRANCH"
           git add Emeritus.yaml
-          if ! git diff --cached --quiet; then
-            git commit -m "Update Emeritus.yaml"
-            git remote set-url origin https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/asyncapi/community.git
-            git push origin update-emeritus-${{ github.run_id }}
-          else
+          if git diff --cached --quiet; then
             echo "No updates to Emeritus.yaml; skipping commit/push."
+            exit 0
           fi
-
-      - name: Create PR
-        run: |
-          gh pr create --title "docs(community): update latest emeritus list" --body "Updated Emeritus list is available and this PR introduces changes with latest information about Emeritus" --head update-emeritus-${{ github.run_id }}
+          git commit -m "Update Emeritus.yaml"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/asyncapi/community.git" "$BRANCH"
+          gh pr create \
+            --title "docs(community): update latest emeritus list" \
+            --body "Updated Emeritus list is available and this PR introduces changes with latest information about Emeritus" \
+            --head "$BRANCH"
 
   notify_slack_on_failure:
     if: always() && (needs.detect_ambassador_changes.result == 'failure' || needs.add_ambassador.result == 'failure' || needs.display_message.result == 'failure' || needs.update_emeritus.result == 'failure' || needs.remove_ambassador.result == 'failure' || needs.remove_ambassador_goodbye.result == 'failure')
     needs: [detect_ambassador_changes, add_ambassador, display_message, update_emeritus, remove_ambassador_goodbye, remove_ambassador]
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Report workflow run status to Slack
-        uses: rtCamp/action-slack-notify@v2
+        uses: rtCamp/action-slack-notify@33ca3be66c6f378fe1610fd1d5258632dbed5e58 # v2.4.0
         env:
-          SLACK_WEBHOOK: ${{secrets.SLACK_CI_FAIL_NOTIFY}}
+          SLACK_WEBHOOK: ${{ secrets.SLACK_CI_FAIL_NOTIFY }}
           SLACK_TITLE: '🚨 Ambassador Management Workflow failed 🚨'
           SLACK_MESSAGE: 'Failed to post a message to new Ambassador'
           MSG_MINIMAL: true

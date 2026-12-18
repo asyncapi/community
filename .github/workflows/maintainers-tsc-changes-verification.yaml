@@ -6,98 +6,95 @@ on:
     paths:
       - "MAINTAINERS.yaml"
 
+# SECURITY: this workflow runs on pull_request_target, so it executes in the base
+# repo's context with access to secrets. It must therefore NEVER check out or run
+# the PR author's code. Instead of checking out the fork and running `npm install`
+# (which would run the fork's install scripts on a secret-bearing runner), it reads
+# both versions of MAINTAINERS.yaml through the API and parses them in-memory.
+permissions: {}
+
 jobs:
   verify-changes-if-tsc-if-maintainers:
-    # if statement to check if the PR is open.
     if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read # read MAINTAINERS.yaml from base and head commits via the API
     steps:
-      - name: Checkout main branch
-        uses: actions/checkout@v3
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          ref: master
-          path: community-main
+          node-version: '24.18.0'
 
-      - name: Checkout PR branch
-        uses: actions/checkout@v3
-        with:
-          ref: ${{github.event.pull_request.head.ref}}
-          repository: ${{github.event.pull_request.head.repo.full_name}}
-          path: pr-branch
-
-      - name: Install js-yaml
-        run: npm install js-yaml@4.1.0
+      # No checkout of untrusted PR code. We install a single pinned dependency
+      # into an empty workspace with --ignore-scripts, so nothing the PR author
+      # controls is ever executed.
+      - name: Install js-yaml (no scripts)
+        run: npm install --ignore-scripts js-yaml@4.1.0
 
       - name: Verify changes in MAINTAINERS.yaml
         id: verify-changes
-        uses: actions/github-script@v6
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-            const yaml = require("js-yaml");
-            const fs = require("fs");
+            const yaml = require('js-yaml');
 
-            const mainFile = yaml.load(fs.readFileSync("./community-main/MAINTAINERS.yaml", "utf8"));
-            const prFile = yaml.load(fs.readFileSync("./pr-branch/MAINTAINERS.yaml", "utf8"));
-
-            const beforeMaintainers = new Map(mainFile.map((maintainer) => [maintainer.name, {github: maintainer.github, repos: maintainer.repos || []}]));
-            let errorMessages = [];
-
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const pull_number = context.issue.number;
-            const author = context.payload.pull_request.user.login;
-            let removedTscMembers = [];
-
-            // If the PR is made by the bot.
-            if (author === 'asyncapi-bot') {
-              core.info('Changes made by asyncapi-bot')
-              core.setOutput('errorMessages', JSON.stringify(errorMessages));
-
-              const removedMaintainers = mainFile.filter(
-                (mainMaintainer) => !prFile.some((maintainer) => mainMaintainer.github === maintainer.github)
-              );
-              removedTscMembers = removedMaintainers.filter(maintainer => maintainer.isTscMember);
-
-              if (removedTscMembers.length > 0) {
-                core.setOutput("removedTscMembers", JSON.stringify(removedTscMembers));
-              }
-              else {
-                return
-              }
+            async function readYaml(owner, repo, ref) {
+              const res = await github.rest.repos.getContent({
+                owner, repo, path: 'MAINTAINERS.yaml', ref,
+              });
+              const text = Buffer.from(res.data.content, 'base64').toString('utf8');
+              return yaml.load(text);
             }
 
-            // detecting if changes in the PR contain removal of maintainer object 
+            const pr = context.payload.pull_request;
+            // Base version: always from the trusted base repo at the PR base commit.
+            const mainFile = await readYaml(context.repo.owner, context.repo.repo, pr.base.sha);
+            // Head version: read as DATA from the (possibly fork) head commit. We only
+            // ever parse it as YAML; we never execute anything from that repo.
+            const prFile = await readYaml(pr.head.repo.owner.login, pr.head.repo.name, pr.head.sha);
+
+            const beforeMaintainers = new Map(
+              mainFile.map((m) => [m.name, { github: m.github, repos: m.repos || [] }])
+            );
+            let errorMessages = [];
+            const author = pr.user.login;
+            let removedTscMembers = [];
+
+            if (author === 'asyncapi-bot') {
+              core.info('Changes made by asyncapi-bot');
+              core.setOutput('errorMessages', JSON.stringify(errorMessages));
+              const removedMaintainers = mainFile.filter(
+                (mainM) => !prFile.some((m) => mainM.github === m.github)
+              );
+              removedTscMembers = removedMaintainers.filter((m) => m.isTscMember);
+              if (removedTscMembers.length > 0) {
+                core.setOutput('removedTscMembers', JSON.stringify(removedTscMembers));
+              }
+              return;
+            }
+
             if (prFile.length < mainFile.length) {
               errorMessages.push('A maintainer has been removed from `MAINTAINERS.yaml` file. Only `asyncapi-bot` can make such changes. Maintainers are removed from the file in an automated way only if they are no longer mentioned in `CODEOWNERS` file in any repository under AsyncAPI GitHub organization.');
             }
 
             for (const maintainer of prFile) {
-              // retrieve the previous data of the maintainer from the main file
               const previousData = beforeMaintainers.get(maintainer.name);
-              // if the maintainer is not found in the previous data, it is a new maintainer 
               if (!previousData) {
                 errorMessages.push(`A new maintainer, ${maintainer.name}, has been added to MAINTAINERS.yaml. Only asyncapi-bot can make such changes. Maintainers are added to the file in an automated way only if they are mentioned in the CODEOWNERS file in any repository under AsyncAPI GitHub organization.`);
               } else {
-                // retrieve the previous GitHub key and repositories of the maintainer
                 const previousGithub = previousData.github;
                 const previousRepos = previousData.repos;
-                // check if the GitHub key for the maintainer has been modified
                 if (previousGithub !== maintainer.github) {
                   errorMessages.push(`GitHub key for ${maintainer.name} has been modified in MAINTAINERS.yaml. Only asyncapi-bot can make such changes. This information is derived from the CODEOWNERS file located in any repository under AsyncAPI GitHub organization.`);
                 }
-                // check if the repositories list for the maintainer has been modified
                 if (previousRepos.toString() !== (maintainer.repos || []).toString()) {
-                  // Check if a human added a repo to the maintainer's repository list
                   const previousReposLength = previousData.repos.length;
-                  const currentReposLength = (maintainer.repos || []).length;                
-                  // Check if a repository is added by a human
+                  const currentReposLength = (maintainer.repos || []).length;
                   if (currentReposLength > previousReposLength) {
                     const addedRepos = (maintainer.repos || []).slice(previousReposLength);
                     errorMessages.push(`New repositories (${addedRepos.join(', ')}) have been added to ${maintainer.name}'s repository list in MAINTAINERS.yaml. Only asyncapi-bot can make such changes. This information is derived from the CODEOWNERS file located in any repository under AsyncAPI GitHub organization.`);
                   }
-                  // Check if a repository is removed by a human
                   if (currentReposLength < previousReposLength) {
                     const removedRepos = previousData.repos.slice(currentReposLength);
                     errorMessages.push(`Repositories (${removedRepos.join(', ')}) have been removed from ${maintainer.name}'s repository list in MAINTAINERS.yaml. Only asyncapi-bot can make such changes. This information is derived from the CODEOWNERS file located in any repository under AsyncAPI GitHub organization.`);
@@ -105,13 +102,10 @@ jobs:
                 }
               }
             }
-            // Console log the error messages
-            core.info('Error messages:', errorMessages);
-            // Set the error messages as an output
-            core.info('Setting error messages output...');
+
             core.setOutput('errorMessages', JSON.stringify(errorMessages));
 
-    outputs: 
+    outputs:
       errorMessages: ${{ steps.verify-changes.outputs.errorMessages }}
       removedTscMembers: ${{ steps.verify-changes.outputs.removedTscMembers }}
 
@@ -119,61 +113,48 @@ jobs:
     needs: verify-changes-if-tsc-if-maintainers
     if: needs.verify-changes-if-tsc-if-maintainers.outputs.errorMessages != '[]'
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # comment on the PR
+      pull-requests: write # close the PR
     steps:
       - name: Comment and close the PR if there are any critical changes done by human
-        uses: actions/github-script@v6
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        # The error messages contain attacker-influenced maintainer names, so they are
+        # passed via env (never interpolated into the script body) to avoid injection.
+        env:
+          ERROR_MESSAGES: ${{ needs.verify-changes-if-tsc-if-maintainers.outputs.errorMessages }}
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-            const errorMessagesString = `${{ needs.verify-changes-if-tsc-if-maintainers.outputs.errorMessages }}`;
-            const errorMessages = errorMessagesString ? JSON.parse(errorMessagesString) : [];
+            const errorMessages = process.env.ERROR_MESSAGES
+              ? JSON.parse(process.env.ERROR_MESSAGES)
+              : [];
             console.log('Parsed errorMessages:', errorMessages);
-            if (errorMessages && Array.isArray(errorMessages) && errorMessages.length > 0) {
-              const owner = context.repo.owner;
-              const repo = context.repo.repo;
-              const pull_number = context.issue.number;
-              const commentBody = errorMessages[0];
-              const commentContext = {
-                owner: owner,
-                repo: repo,
-                issue_number: pull_number,
-                body: commentBody
-              };
-              github.rest.issues.createComment(commentContext);
-              github.rest.pulls.update({
-                owner: owner,
-                repo: repo,
-                pull_number: pull_number,
-                state: 'closed'
-              });
+            if (Array.isArray(errorMessages) && errorMessages.length > 0) {
+              const { owner, repo } = context.repo;
+              const issue_number = context.issue.number;
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: errorMessages[0] });
+              await github.rest.pulls.update({ owner, repo, pull_number: issue_number, state: 'closed' });
             } else {
               console.info('errorMessages is empty.');
             }
 
   block-bot-from-tsc-removal:
     needs: verify-changes-if-tsc-if-maintainers
-    if:  needs.verify-changes-if-tsc-if-maintainers.outputs.removedTscMembers !=  ''
+    if: needs.verify-changes-if-tsc-if-maintainers.outputs.removedTscMembers != ''
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # comment and add a label on the PR
     steps:
       - name: Comment on PR if TSC member is removed by asyncapi-bot
-        if: steps.verify-changes-if-tsc-if-maintainers.outputs.removedTscMembers != ''
-        uses: actions/github-script@v6
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           script: |
-              const issueComment = {
-                  owner: github.context.repo.owner,
-                  repo: github.context.repo.repo,
-                  issue_number: github.context.issue.number,
-                  body: 'A TSC member has been removed in this PR. Maintainers of this repository need to review and approve this PR.'
-              }
-              
-              const addLabel = {
-                  owner: github.context.repo.owner,
-                  repo: github.context.repo.repo,
-                  issue_number: github.context.issue.number,
-                  labels: ['do-not-merge']
-              }
-              
-              github.rest.issues.createComment(issueComment);
-              github.rest.issues.addLabels(addLabel);
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            await github.rest.issues.createComment({
+              owner, repo, issue_number,
+              body: 'A TSC member has been removed in this PR. Maintainers of this repository need to review and approve this PR.',
+            });
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['do-not-merge'] });
