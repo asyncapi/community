@@ -124,7 +124,7 @@ The groups can be mentioned in the slack messages using the `@<group-name>` synt
 The following groups are being created currently:
 - `tsc`
 
-  This group is for the Technical Steering Committee members mentioned in the [TSC_MEMBERS](../../../TSC_MEMBERS.json) file. Can be used to mention all the TSC members at once.
+  This group is for the Technical Steering Committee members mentioned in the [TSC_BOARD_MEMBERS](../../../TSC_BOARD_MEMBERS.yaml) file. Can be used to mention all the TSC members at once.
 
 - `maintainers`
 
